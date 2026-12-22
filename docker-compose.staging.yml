@@ -1,0 +1,26 @@
+# Staging override — guarantees complete credential, DB, port, and webhook isolation
+# Usage: docker compose -p lowpass-staging -f docker-compose.yml -f docker-compose.staging.yml --env-file .env.staging up -d
+
+services:
+  n8n-main:
+    environment:
+      APP_ENV: staging
+      N8N_PROTOCOL: http
+      N8N_HOST: localhost
+    ports:
+      - "127.0.0.1:15678:5678"
+
+  n8n-webhook:
+    environment:
+      APP_ENV: staging
+    ports:
+      - "127.0.0.1:15679:5678"
+
+  n8n-worker:
+    environment:
+      APP_ENV: staging
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 512M

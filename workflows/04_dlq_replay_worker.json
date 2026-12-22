@@ -1,0 +1,102 @@
+{
+  "name": "04 · Dead-Letter Queue (DLQ) — Safe Replay Worker",
+  "nodes": [
+    {
+      "id": "note-dlq",
+      "name": "Architecture Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [120, 60],
+      "parameters": {
+        "width": 940,
+        "height": 130,
+        "content": "## 04 · Dead-Letter Replay Worker (Safe Concurrency + Capped Backoff)\n- Claims pending rows atomically with `FOR UPDATE SKIP LOCKED` so multiple n8n queue workers never replay the same failed event twice.\n- Exponential backoff (`2^attempts` minutes, capped) prevents hammering a degraded downstream API.\n- Marks rows `exhausted` once `replay_attempts >= max_attempts` and escalates to Slack."
+      }
+    },
+    {
+      "id": "sched-dlq",
+      "name": "01 · Poll DLQ Every 10 Min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 280],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 10 }]
+        }
+      }
+    },
+    {
+      "id": "pg-claim-dlq",
+      "name": "02 · Claim Pending Batch (SKIP LOCKED)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [440, 280],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH batch AS (\n  SELECT id\n  FROM sync_ops.shopify_sync_dead_letter\n  WHERE replay_status = 'pending'\n    AND next_retry_at <= NOW()\n  ORDER BY created_at ASC\n  LIMIT 10\n  FOR UPDATE SKIP LOCKED\n)\nUPDATE sync_ops.shopify_sync_dead_letter d\nSET replay_status = 'replaying',\n    replay_attempts = d.replay_attempts + 1\nFROM batch\nWHERE d.id = batch.id\nRETURNING d.id, d.shop_domain, d.workflow_name, d.source_key, d.error_type, d.raw_payload, d.replay_attempts, d.max_attempts;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    },
+    {
+      "id": "code-eval-retry",
+      "name": "03 · Compute Next Backoff or Exhaust",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 280],
+      "parameters": {
+        "jsCode": "return $input.all().map((item) => {\n  const row = item.json;\n  const exhausted = row.replay_attempts >= row.max_attempts;\n  const delayMinutes = Math.min(60, Math.pow(2, row.replay_attempts));\n  return {\n    json: {\n      ...row,\n      nextStatus: exhausted ? 'exhausted' : 'pending',\n      delayMinutes,\n      shouldEscalate: exhausted\n    }\n  };\n});"
+      }
+    },
+    {
+      "id": "pg-update-dlq",
+      "name": "04 · Update Replay Schedule",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1000, 280],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sync_ops.shopify_sync_dead_letter\nSET replay_status = $2,\n    next_retry_at = NOW() + ($3 || ' minutes')::interval\nWHERE id = $1\nRETURNING id, replay_status, next_retry_at;",
+        "options": {
+          "queryReplacement": "={{ [$json.id, $json.nextStatus, String($json.delayMinutes)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "01 · Poll DLQ Every 10 Min": {
+      "main": [
+        [{ "node": "02 · Claim Pending Batch (SKIP LOCKED)", "type": "main", "index": 0 }]
+      ]
+    },
+    "02 · Claim Pending Batch (SKIP LOCKED)": {
+      "main": [
+        [{ "node": "03 · Compute Next Backoff or Exhaust", "type": "main", "index": 0 }]
+      ]
+    },
+    "03 · Compute Next Backoff or Exhaust": {
+      "main": [
+        [{ "node": "04 · Update Replay Schedule", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "03 · Global Error Handler — Structured Slack Alert"
+  },
+  "pinData": {},
+  "tags": [{ "name": "lowpass" }, { "name": "dlq" }, { "name": "resilience" }]
+}

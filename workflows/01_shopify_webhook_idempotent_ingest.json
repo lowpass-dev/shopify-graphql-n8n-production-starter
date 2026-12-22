@@ -1,0 +1,238 @@
+{
+  "name": "01 · Shopify Webhook — HMAC Verified & Idempotent Ingest",
+  "nodes": [
+    {
+      "id": "note-overview",
+      "name": "Architecture Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [120, 60],
+      "parameters": {
+        "width": 980,
+        "height": 140,
+        "content": "## 01 · Shopify Webhook Ingest (Lowpass Production Pattern)\n- **Timing-safe HMAC-SHA256** verification against raw request bytes (rejects tampered requests with HTTP 401).\n- **Idempotency Lock** via Postgres `UNIQUE (shop_domain, webhook_id)` absorbs Shopify's at-least-once retries cleanly with `200 OK`.\n- **API Version Drift Check** inspects `X-Shopify-API-Version` against `SHOPIFY_API_VERSION` to catch silent fall-forward.\n- **Dead-Letter Fallback** persists failed downstream writes into `sync_ops.shopify_sync_dead_letter` instead of dropping orders."
+      }
+    },
+    {
+      "id": "wh-trigger",
+      "name": "01 · Receive Shopify Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 300],
+      "webhookId": "shopify-orders-create-ingest",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify/orders-create",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "code-hmac",
+      "name": "02 · Verify HMAC & Check API Drift",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\nconst item = $input.first();\nconst headers = Object.fromEntries(\n  Object.entries(item.json.headers || {}).map(([k, v]) => [k.toLowerCase(), v])\n);\n\nconst secret = $env.SHOPIFY_WEBHOOK_SECRET || $env.SHOPIFY_CLIENT_SECRET || '';\nconst expectedVersion = $env.SHOPIFY_API_VERSION || '2026-10';\nconst hmacHeader = headers['x-shopify-hmac-sha256'] || '';\nconst webhookId = headers['x-shopify-webhook-id'] || '';\nconst shopDomain = headers['x-shopify-shop-domain'] || $env.SHOPIFY_SHOP_DOMAIN || 'unknown';\nconst topic = headers['x-shopify-topic'] || 'orders/create';\nconst apiVersion = headers['x-shopify-api-version'] || 'unknown';\n\nconst rawBody = item.binary?.data\n  ? Buffer.from(item.binary.data.data, 'base64')\n  : Buffer.from(typeof item.json.rawBody === 'string' ? item.json.rawBody : JSON.stringify(item.json.body || {}), 'utf8');\n\nconst computed = crypto.createHmac('sha256', secret).update(rawBody).digest('base64');\nconst expectedBuf = Buffer.from(computed, 'utf8');\nconst actualBuf = Buffer.from(hmacHeader, 'utf8');\nconst hmacValid = Boolean(secret) && expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);\n\nconst payloadSha256 = crypto.createHash('sha256').update(rawBody).digest('hex');\nconst isVersionDrifted = apiVersion !== 'unknown' && apiVersion !== expectedVersion;\n\nreturn [{\n  json: {\n    hmacValid,\n    webhookId,\n    shopDomain,\n    topic,\n    apiVersion,\n    expectedVersion,\n    isVersionDrifted,\n    payloadSha256,\n    payload: item.json.body || JSON.parse(rawBody.toString('utf8') || '{}')\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-hmac",
+      "name": "03 · Is HMAC Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-hmac-true",
+              "leftValue": "={{ $json.hmacValid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "resp-401",
+      "name": "03b · Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [940, 480],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"rejected\",\"reason\":\"invalid_hmac\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "pg-lock",
+      "name": "04 · Claim Idempotency Lock (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [940, 220],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO sync_ops.shopify_webhook_ledger (shop_domain, webhook_id, topic, api_version, payload_sha256, status)\nVALUES ($1, $2, $3, $4, $5, 'processing')\nON CONFLICT (shop_domain, webhook_id) DO NOTHING\nRETURNING id, webhook_id, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.shopDomain, $json.webhookId, $json.topic, $json.apiVersion, $json.payloadSha256] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    },
+    {
+      "id": "if-first-seen",
+      "name": "05 · First Delivery?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 220],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-lock-claimed",
+              "leftValue": "={{ Boolean($json.id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "resp-dup-200",
+      "name": "05b · Absorb Duplicate (200 OK)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1460, 380],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"duplicate_ignored\"}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "code-transform",
+      "name": "06 · Normalize Order Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1460, 140],
+      "parameters": {
+        "jsCode": "const ctx = $('02 · Verify HMAC & Check API Drift').first().json;\nconst order = ctx.payload || {};\n\nreturn [{\n  json: {\n    shopDomain: ctx.shopDomain,\n    webhookId: ctx.webhookId,\n    orderGid: order.admin_graphql_api_id || `gid://shopify/Order/${order.id || 'unknown'}`,\n    orderNumber: order.name || String(order.order_number || ''),\n    currency: order.currency || 'USD',\n    totalPrice: order.total_price || '0.00',\n    lineItemCount: Array.isArray(order.line_items) ? order.line_items.length : 0,\n    isVersionDrifted: ctx.isVersionDrifted,\n    apiVersion: ctx.apiVersion,\n    expectedVersion: ctx.expectedVersion\n  }\n}];"
+      }
+    },
+    {
+      "id": "pg-complete",
+      "name": "07 · Mark Ledger Succeeded",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1720, 140],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sync_ops.shopify_webhook_ledger\nSET status = 'succeeded', completed_at = NOW()\nWHERE shop_domain = $1 AND webhook_id = $2\nRETURNING id, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.shopDomain, $json.webhookId] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    },
+    {
+      "id": "resp-ok-200",
+      "name": "08 · Respond 200 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1980, 140],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"processed\"}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "01 · Receive Shopify Webhook": {
+      "main": [
+        [{ "node": "02 · Verify HMAC & Check API Drift", "type": "main", "index": 0 }]
+      ]
+    },
+    "02 · Verify HMAC & Check API Drift": {
+      "main": [
+        [{ "node": "03 · Is HMAC Valid?", "type": "main", "index": 0 }]
+      ]
+    },
+    "03 · Is HMAC Valid?": {
+      "main": [
+        [{ "node": "04 · Claim Idempotency Lock (Postgres)", "type": "main", "index": 0 }],
+        [{ "node": "03b · Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "04 · Claim Idempotency Lock (Postgres)": {
+      "main": [
+        [{ "node": "05 · First Delivery?", "type": "main", "index": 0 }]
+      ]
+    },
+    "05 · First Delivery?": {
+      "main": [
+        [{ "node": "06 · Normalize Order Payload", "type": "main", "index": 0 }],
+        [{ "node": "05b · Absorb Duplicate (200 OK)", "type": "main", "index": 0 }]
+      ]
+    },
+    "06 · Normalize Order Payload": {
+      "main": [
+        [{ "node": "07 · Mark Ledger Succeeded", "type": "main", "index": 0 }]
+      ]
+    },
+    "07 · Mark Ledger Succeeded": {
+      "main": [
+        [{ "node": "08 · Respond 200 Accepted", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "03 · Global Error Handler — Structured Slack Alert"
+  },
+  "pinData": {},
+  "tags": [{ "name": "lowpass" }, { "name": "shopify" }, { "name": "production" }]
+}

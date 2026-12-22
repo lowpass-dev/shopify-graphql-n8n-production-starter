@@ -1,0 +1,30 @@
+# Example production Caddyfile — automatic TLS + clean split between UI and Webhook workers
+# Replace domains before deploying to your VPS.
+
+# Admin UI (recommend restricting to agency VPN/IP allowlist or Cloudflare Access)
+n8n.your-agency-domain.com {
+    encode gzip zstd
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+    reverse_proxy 127.0.0.1:5678 {
+        flush_interval -1
+    }
+}
+
+# Dedicated high-throughput webhook ingress -> routes directly to n8n-webhook process
+hooks.your-agency-domain.com {
+    encode gzip
+    handle /webhook/* {
+        reverse_proxy 127.0.0.1:5679
+    }
+    handle /webhook-test/* {
+        reverse_proxy 127.0.0.1:5678
+    }
+    handle {
+        respond "Not Found" 404
+    }
+}

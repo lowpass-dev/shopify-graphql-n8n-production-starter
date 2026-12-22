@@ -1,0 +1,344 @@
+{
+  "name": "02 · Shopify Raw GraphQL — Cursor Pagination & Silent-Failure Guard",
+  "nodes": [
+    {
+      "id": "note-graphql",
+      "name": "Architecture Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [100, 40],
+      "parameters": {
+        "width": 1220,
+        "height": 165,
+        "content": "## 02 · Shopify Raw GraphQL Cursor Sync (2026 Dev Dashboard Ready)\n- **2026 Auth Support**: Exchanges `SHOPIFY_CLIENT_ID` + `SHOPIFY_CLIENT_SECRET` via `client_credentials` grant once per run (with optional legacy `SHOPIFY_ADMIN_TOKEN` fallback).\n- Uses **raw HTTP POST to Admin GraphQL (`2026-10`)** instead of brittle native REST wrappers.\n- **Catches `200 OK` Silent Failures**: explicitly inspects `body.errors` and `userErrors`.\n- **Catches Silent Fall-Forward**: compares `X-Shopify-API-Version` header against `SHOPIFY_API_VERSION` and logs audit rows.\n- **Proactive Throttle Backoff**: reads `extensions.cost.throttleStatus` and pauses BEFORE triggering Shopify 429 rate limits."
+      }
+    },
+    {
+      "id": "sched-trigger",
+      "name": "01 · Schedule Sync (Every 15 Min)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [140, 320],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      }
+    },
+    {
+      "id": "pg-read-cursor",
+      "name": "02 · Load Checkpoint Cursor",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [380, 320],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT sync_name, last_cursor, last_synced_at\nFROM sync_ops.shopify_sync_checkpoints\nWHERE sync_name = 'shopify_orders_graphql_sync'\nLIMIT 1;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    },
+    {
+      "id": "if-static-token",
+      "name": "02a · Legacy Static Token Set?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [620, 320],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-static-token",
+              "leftValue": "={{ Boolean($env.SHOPIFY_ADMIN_TOKEN) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "http-oauth-token",
+      "name": "02b · Exchange client_credentials Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, 440],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ `https://${$env.SHOPIFY_SHOP_DOMAIN}/admin/oauth/access_token` }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "grant_type", "value": "client_credentials" },
+            { "name": "client_id", "value": "={{ $env.SHOPIFY_CLIENT_ID }}" },
+            { "name": "client_secret", "value": "={{ $env.SHOPIFY_CLIENT_SECRET }}" }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "code-init-query",
+      "name": "03 · Build GraphQL Cursor Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 320],
+      "parameters": {
+        "jsCode": "const prev = $input.first()?.json || {};\nconst checkpointRow = $('02 · Load Checkpoint Cursor').first()?.json || {};\nconst accessToken = prev.adminToken || prev.access_token || $env.SHOPIFY_ADMIN_TOKEN || '';\nconst cursor = prev.nextCursor !== undefined ? prev.nextCursor : (checkpointRow.last_cursor || null);\nconst pageCount = (prev.pageCount || 0) + 1;\n\nconst query = `\n  query FetchOrdersPage($first: Int!, $after: String) {\n    orders(first: $first, after: $after, sortKey: UPDATED_AT) {\n      edges {\n        cursor\n        node {\n          id\n          name\n          updatedAt\n          displayFinancialStatus\n          displayFulfillmentStatus\n          totalPriceSet {\n            shopMoney { amount currencyCode }\n          }\n        }\n      }\n      pageInfo {\n        hasNextPage\n        endCursor\n      }\n    }\n  }\n`;\n\nreturn [{\n  json: {\n    shopDomain: $env.SHOPIFY_SHOP_DOMAIN,\n    expectedVersion: $env.SHOPIFY_API_VERSION || '2026-10',\n    graphqlUrl: `https://${$env.SHOPIFY_SHOP_DOMAIN}/admin/api/${$env.SHOPIFY_API_VERSION || '2026-10'}/graphql.json`,\n    adminToken: accessToken,\n    pageCount,\n    requestBody: {\n      query,\n      variables: { first: 50, after: cursor }\n    }\n  }\n}];"
+      }
+    },
+    {
+      "id": "http-graphql",
+      "name": "04 · POST Shopify Admin GraphQL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1380, 320],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.graphqlUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-Shopify-Access-Token", "value": "={{ $json.adminToken }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.requestBody) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "code-guard",
+      "name": "05 · Guard Silent Errors, Drift & Cost",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1640, 320],
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst reqMeta = $('03 · Build GraphQL Cursor Request').first().json;\nconst headers = Object.fromEntries(\n  Object.entries(resp.headers || {}).map(([k, v]) => [k.toLowerCase(), v])\n);\nconst body = typeof resp.body === 'string' ? JSON.parse(resp.body) : (resp.body || {});\nconst statusCode = resp.statusCode || 200;\n\n// 1. Detect Shopify silent fall-forward version drift\nconst returnedVersion = headers['x-shopify-api-version'] || 'unknown';\nconst isVersionDrifted = returnedVersion !== 'unknown' && returnedVersion !== reqMeta.expectedVersion;\n\n// 2. Detect HTTP errors OR GraphQL 200 OK embedded errors/userErrors\nconst topErrors = Array.isArray(body.errors) ? body.errors : [];\nconst userErrors = [];\nfor (const val of Object.values(body.data || {})) {\n  if (val && Array.isArray(val.userErrors) && val.userErrors.length > 0) {\n    userErrors.push(...val.userErrors);\n  }\n}\n\nconst hasFailure = statusCode >= 400 || topErrors.length > 0 || userErrors.length > 0;\nconst errorType = statusCode === 429\n  ? 'RATE_LIMIT_EXHAUSTED'\n  : topErrors.length > 0\n    ? 'GRAPHQL_200_ERRORS'\n    : userErrors.length > 0\n      ? 'GRAPHQL_200_USER_ERRORS'\n      : isVersionDrifted\n        ? 'API_VERSION_DRIFT'\n        : null;\n\n// 3. Proactive cost-based throttle backoff (prevent 429 before it happens)\nconst throttle = body.extensions?.cost?.throttleStatus || null;\nlet suggestedWaitMs = 0;\nif (throttle && throttle.currentlyAvailable < 200 && throttle.restoreRate > 0) {\n  const needed = 250 - throttle.currentlyAvailable;\n  suggestedWaitMs = Math.ceil((needed / throttle.restoreRate) * 1000);\n}\n\nconst edges = body.data?.orders?.edges || [];\nconst pageInfo = body.data?.orders?.pageInfo || { hasNextPage: false, endCursor: null };\n\nreturn [{\n  json: {\n    shopDomain: reqMeta.shopDomain,\n    adminToken: reqMeta.adminToken,\n    expectedVersion: reqMeta.expectedVersion,\n    returnedVersion,\n    isVersionDrifted,\n    statusCode,\n    hasFailure,\n    errorType,\n    errorSummary: hasFailure ? JSON.stringify({ statusCode, topErrors, userErrors }).slice(0, 1000) : '',\n    suggestedWaitMs,\n    pageCount: reqMeta.pageCount,\n    recordCount: edges.length,\n    orders: edges.map((e) => e.node),\n    hasNextPage: Boolean(pageInfo.hasNextPage) && reqMeta.pageCount < 25,\n    nextCursor: pageInfo.endCursor || null,\n    rawPayload: body\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-healthy",
+      "name": "06 · Response Healthy?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1900, 320],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-no-failure",
+              "leftValue": "={{ $json.hasFailure }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "pg-dlq-insert",
+      "name": "06b · Push Failure to DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2160, 500],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO sync_ops.shopify_sync_dead_letter\n  (environment, shop_domain, workflow_name, source_key, error_type, error_summary, raw_payload)\nVALUES ($1, $2, '02 · Shopify Raw GraphQL Sync', $3, $4, $5, $6::jsonb)\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ [$env.APP_ENV || 'production', $json.shopDomain, 'page-' + $json.pageCount, $json.errorType || 'UNEXPECTED_ERROR', $json.errorSummary, JSON.stringify($json.rawPayload)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    },
+    {
+      "id": "pg-save-checkpoint",
+      "name": "07 · Save Checkpoint & Audit Version",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2160, 220],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH audit AS (\n  INSERT INTO sync_ops.shopify_api_version_audit (shop_domain, workflow_name, expected_version, returned_version, is_drifted)\n  VALUES ($1, '02 · Shopify Raw GraphQL Sync', $2, $3, $4)\n)\nINSERT INTO sync_ops.shopify_sync_checkpoints (sync_name, shop_domain, last_cursor, records_synced, updated_at)\nVALUES ('shopify_orders_graphql_sync', $1, $5, $6, NOW())\nON CONFLICT (sync_name) DO UPDATE SET\n  last_cursor = COALESCE(EXCLUDED.last_cursor, sync_ops.shopify_sync_checkpoints.last_cursor),\n  records_synced = sync_ops.shopify_sync_checkpoints.records_synced + EXCLUDED.records_synced,\n  updated_at = NOW()\nRETURNING sync_name, last_cursor;",
+        "options": {
+          "queryReplacement": "={{ [$json.shopDomain, $json.expectedVersion, $json.returnedVersion, $json.isVersionDrifted, $json.nextCursor, $json.recordCount] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres Sync Ops"
+        }
+      }
+    },
+    {
+      "id": "if-next-page",
+      "name": "08 · Has Next Page?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2420, 220],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-next-page",
+              "leftValue": "={{ $('05 · Guard Silent Errors, Drift & Cost').first().json.hasNextPage }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "wait-throttle",
+      "name": "09 · Throttle Backoff Wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [2420, 40],
+      "parameters": {
+        "amount": "={{ Math.max(1, Math.ceil(($('05 · Guard Silent Errors, Drift & Cost').first().json.suggestedWaitMs || 500) / 1000)) }}",
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "code-carry-next",
+      "name": "10 · Carry Token & Next Cursor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 40],
+      "parameters": {
+        "jsCode": "const guard = $('05 · Guard Silent Errors, Drift & Cost').first().json;\nreturn [{\n  json: {\n    adminToken: guard.adminToken,\n    nextCursor: guard.nextCursor,\n    pageCount: guard.pageCount\n  }\n}];"
+      }
+    }
+  ],
+  "connections": {
+    "01 · Schedule Sync (Every 15 Min)": {
+      "main": [
+        [{ "node": "02 · Load Checkpoint Cursor", "type": "main", "index": 0 }]
+      ]
+    },
+    "02 · Load Checkpoint Cursor": {
+      "main": [
+        [{ "node": "02a · Legacy Static Token Set?", "type": "main", "index": 0 }]
+      ]
+    },
+    "02a · Legacy Static Token Set?": {
+      "main": [
+        [{ "node": "03 · Build GraphQL Cursor Request", "type": "main", "index": 0 }],
+        [{ "node": "02b · Exchange client_credentials Token", "type": "main", "index": 0 }]
+      ]
+    },
+    "02b · Exchange client_credentials Token": {
+      "main": [
+        [{ "node": "03 · Build GraphQL Cursor Request", "type": "main", "index": 0 }]
+      ]
+    },
+    "03 · Build GraphQL Cursor Request": {
+      "main": [
+        [{ "node": "04 · POST Shopify Admin GraphQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "04 · POST Shopify Admin GraphQL": {
+      "main": [
+        [{ "node": "05 · Guard Silent Errors, Drift & Cost", "type": "main", "index": 0 }]
+      ]
+    },
+    "05 · Guard Silent Errors, Drift & Cost": {
+      "main": [
+        [{ "node": "06 · Response Healthy?", "type": "main", "index": 0 }]
+      ]
+    },
+    "06 · Response Healthy?": {
+      "main": [
+        [{ "node": "07 · Save Checkpoint & Audit Version", "type": "main", "index": 0 }],
+        [{ "node": "06b · Push Failure to DLQ", "type": "main", "index": 0 }]
+      ]
+    },
+    "07 · Save Checkpoint & Audit Version": {
+      "main": [
+        [{ "node": "08 · Has Next Page?", "type": "main", "index": 0 }]
+      ]
+    },
+    "08 · Has Next Page?": {
+      "main": [
+        [{ "node": "09 · Throttle Backoff Wait", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "09 · Throttle Backoff Wait": {
+      "main": [
+        [{ "node": "10 · Carry Token & Next Cursor", "type": "main", "index": 0 }]
+      ]
+    },
+    "10 · Carry Token & Next Cursor": {
+      "main": [
+        [{ "node": "03 · Build GraphQL Cursor Request", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "03 · Global Error Handler — Structured Slack Alert"
+  },
+  "pinData": {},
+  "tags": [{ "name": "lowpass" }, { "name": "shopify" }, { "name": "graphql" }, { "name": "2026-10" }]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "shopify-graphql-n8n-production-starter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Production-grade self-hosted n8n (Queue Mode) + Shopify Admin GraphQL starter with silent-failure detection, API version drift audit, HMAC idempotency, and dead-letter replay.",
+  "scripts": {
+    "test": "node --test tests/verify-guards.mjs && node scripts/validate-workflows.mjs",
+    "validate:workflows": "node scripts/validate-workflows.mjs",
+    "smoke:live": "node scripts/live-sandbox-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
